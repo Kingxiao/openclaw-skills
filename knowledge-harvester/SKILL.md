@@ -211,6 +211,9 @@ tags: [tag1, tag2, tag3]
 > **⚠️ P-2026-06-27-02 (2026-07-03 复盘强制落地)**: Step 2 快筛后若当日 batch domain 分布 ≥ 85% 单一域（如 AI），自动把该域边界 PASS 候选（评分 6.5-7.0）降级为 SKIP，让其他域 PASS 补足。验证方法: domain 分布表 grep `ai = X%` 应 ≤ 85%。
 > 实施位置: Step 2 → Step 4 之间增加"domain quota 过滤"步骤，单条 PASS 决策时同时看当日 batch 已 PASS 的 domain 分布。
 
+> **⚠️ P-2026-06-24-04 (2026-07-06 复盘强制落地 — SKIP 保留 domain 字段)**: Step 5 harvest.jsonl 每行 JSONL 必须含 `domain` 字段（包括 SKIP 条目）。来源映射: Layer 1 fetch_sources.py 拉取时基于 sources.yaml 给每条 URL 打预期 domain（Layer 1 字段）；Layer 2 决策时 PASS 条目从候选 domain 选最优；SKIP 条目继承 Layer 1 的预期 domain。验证方法: `cat harvest.jsonl | jq -r 'select(.decision=="SKIP") | .domain' | grep -v null | wc -l` 应 = SKIP 总数；domain 分布表含 SKIP 行统计。
+> 实施位置: Step 1 fetch 完成后立即给每条加 `domain` 字段（基于 URL → sources.yaml 反查）；Step 5 写入 harvest.jsonl 时确保 PASS/SKIP 都带 domain；Step 6 报告 domain 分布表同时算 PASS 与 SKIP。
+
 ---
 
 ## Skill 合成流程（Layer 3 — 宿主 LLM，按需触发）
