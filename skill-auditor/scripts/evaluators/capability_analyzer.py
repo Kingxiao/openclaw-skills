@@ -222,21 +222,11 @@ def calculate_complexity(dependencies: dict, capabilities: dict) -> float:
 
 
 def estimate_coverage(triggers: list, capabilities: dict) -> str:
-    """估计场景覆盖度"""
+    """Return descriptive inventory; counts are not a quality/coverage score."""
     trigger_count = len(triggers)
     capability_count = (len(capabilities.get("primary", [])) + 
                        len(capabilities.get("secondary", [])))
-    
-    if trigger_count >= 15 and capability_count >= 8:
-        return "95%+ (全面覆盖)"
-    elif trigger_count >= 10 and capability_count >= 5:
-        return "85-95% (高覆盖)"
-    elif trigger_count >= 5 and capability_count >= 3:
-        return "70-85% (中等覆盖)"
-    elif trigger_count >= 2:
-        return "50-70% (基础覆盖)"
-    else:
-        return "<50% (有限覆盖)"
+    return f"描述性统计：{trigger_count} 个触发信号，{capability_count} 个能力标题（不代表质量或覆盖率）"
 
 
 def analyze_capability(skill_path: str) -> CapabilityResult:

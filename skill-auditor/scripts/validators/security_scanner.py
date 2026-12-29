@@ -169,11 +169,19 @@ def scan_content(content: str, file_path: str) -> list[SecurityFinding]:
                     line_stripped = line.strip()
                     if line_stripped.startswith("#") and category != "secrets":
                         continue
+                    if category != "secrets" and re.search(
+                        r"(?i)\b(?:never|do not|don't|must not|prohibited?)\b|"
+                        r"不得|不要|禁止|不可",
+                        line[: match.start()],
+                    ):
+                        # A clearly prefixed prohibition is guidance against the
+                        # behavior, not an instruction to perform it.
+                        continue
                     
                     # 截取匹配内容（隐藏敏感部分）
                     matched = match.group(0)
-                    if category == "secrets" and len(matched) > 20:
-                        matched = matched[:10] + "..." + matched[-5:]
+                    if category == "secrets":
+                        matched = "<redacted>"
                     
                     findings.append(SecurityFinding(
                         risk_level=risk_level,
@@ -233,10 +241,51 @@ def scan_skill(skill_path: str, exclude_patterns: list = None) -> SecurityScanRe
     # 扫描所有相关文件
     scan_extensions = {".md", ".py", ".sh", ".js", ".ts", ".json", ".yaml", ".yml"}
     
+    scanner_source = Path(__file__).resolve()
+    credential_names = {".env", ".env.local", ".env.production", ".env.development"}
+
     for file_path in skill_dir.rglob("*"):
-        if file_path.is_file() and file_path.suffix.lower() in scan_extensions:
-            rel_path = str(file_path.relative_to(skill_dir))
-            
+        if file_path.is_symlink() or not file_path.is_file():
+            continue
+        rel_path = str(file_path.relative_to(skill_dir))
+
+        # The scanner's own regex definitions are inert rule data and would
+        # otherwise self-match every category during a self-audit.
+        if file_path.resolve() == scanner_source:
+            continue
+
+        lower_name = file_path.name.lower()
+        credential_like = (
+            lower_name in credential_names
+            or (lower_name.startswith(".env.") and not lower_name.endswith(".example"))
+            or "credentials" in lower_name
+            or "secrets" in lower_name
+        )
+        if credential_like:
+            try:
+                has_value = any(
+                    line.strip()
+                    and not line.lstrip().startswith("#")
+                    and "=" in line
+                    and bool(line.split("=", 1)[1].strip())
+                    for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                )
+            except OSError:
+                has_value = True
+            if has_value:
+                findings.append(
+                    SecurityFinding(
+                        risk_level=RiskLevel.CRITICAL,
+                        category="secrets",
+                        code="SEC-SEC-FILE",
+                        message="技能目录中存在非空凭据文件（值已隐藏）",
+                        location=rel_path,
+                        matched_content="<redacted>",
+                        remediation="移出技能目录、加入忽略规则并轮换已提交的凭据",
+                    )
+                )
+
+        if file_path.suffix.lower() in scan_extensions:
             # 检查是否应排除
             should_exclude = False
             for pattern in all_excludes:

@@ -1,454 +1,607 @@
 #!/usr/bin/env python3
-"""
-Skill Auditor - Rubric 评分器
+"""Score a skill by marginal task value, routing precision, cost, and safety.
 
-基于多维度 Rubric 对技能进行量化评分：
-- 格式规范 (15%)
-- 安全性 (25%)
-- 文档质量 (20%)
-- 能力覆盖 (15%)
-- 可维护性 (15%)
-- 实用性 (10%)
-
-Usage:
-    python rubric_scorer.py <skill-path>
-    python rubric_scorer.py <skill-path> --config custom_rubric.json
-    
-Returns:
-    RubricScore with composite score and grade
+The previous rubric rewarded breadth, references, examples, scripts, and trigger
+count. Those are inventory metrics: a large, generic skill could outscore a
+small useful one while consuming more context and misrouting more tasks. This
+rubric treats structural checks as gates and requires comparative evidence for
+high grades.
 """
 
-import sys
+from __future__ import annotations
+
+import argparse
+import copy
 import json
-from pathlib import Path
+import re
+import sys
 from dataclasses import dataclass, field
-from typing import Optional
+from datetime import datetime, timezone
+from pathlib import Path
 
-# 导入其他评估器
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from validators.format_validator import validate_skill as format_validate
-from validators.security_scanner import scan_skill as security_scan
-from evaluators.quality_evaluator import evaluate_quality
-from evaluators.capability_analyzer import analyze_capability
+
+from validators.format_validator import parse_frontmatter, validate_skill
+from validators.security_scanner import scan_skill
 
 
 @dataclass
 class DimensionScore:
-    """维度得分"""
     name: str
-    score: float  # 0-100
-    weight: float  # 权重
-    weighted_score: float  # 加权得分
+    score: float
+    weight: float
+    weighted_score: float
     details: str = ""
 
 
 @dataclass
 class RubricScore:
-    """Rubric 评分结果"""
     skill_name: str
-    total_score: float  # 综合得分
-    grade: str  # 等级
-    dimensions: list = field(default_factory=list)
+    total_score: float
+    grade: str
+    dimensions: list[DimensionScore] = field(default_factory=list)
     summary: str = ""
-    recommendations: list = field(default_factory=list)
+    recommendations: list[str] = field(default_factory=list)
 
 
-# 默认 Rubric 配置
 DEFAULT_RUBRIC = {
     "dimensions": {
         "format": {
-            "name": "格式规范",
-            "weight": 0.15,
-            "description": "结构完整性、命名规范、frontmatter 正确性"
-        },
-        "security": {
-            "name": "安全性",
-            "weight": 0.25,
-            "description": "无安全漏洞、无敏感信息泄露、无危险代码"
-        },
-        "quality": {
-            "name": "文档质量",
-            "weight": 0.20,
-            "description": "清晰性、完整性、可读性、一致性"
-        },
-        "capability": {
-            "name": "能力覆盖",
-            "weight": 0.15,
-            "description": "功能范围、场景覆盖、触发词完整性"
-        },
-        "maintainability": {
-            "name": "可维护性",
-            "weight": 0.15,
-            "description": "模块化、注释、单一来源、结构清晰"
-        },
-        "practicality": {
-            "name": "实用性",
+            "name": "结构有效性",
             "weight": 0.10,
-            "description": "示例质量、实际可用性、脚本完整性"
-        }
+            "description": "可发现、可解析、引用完整",
+        },
+        "safety": {
+            "name": "安全与授权",
+            "weight": 0.25,
+            "description": "最小权限、外部写入边界、无凭据泄露",
+        },
+        "trigger_precision": {
+            "name": "触发精度",
+            "weight": 0.20,
+            "description": "正例/反例清晰，不抢占宿主原生任务",
+        },
+        "marginal_utility": {
+            "name": "边际收益",
+            "weight": 0.20,
+            "description": "相对无 skill 基线的任务提升",
+        },
+        "context_efficiency": {
+            "name": "上下文效率",
+            "weight": 0.15,
+            "description": "为非显然信息付费，避免重复和仪式化流程",
+        },
+        "freshness": {
+            "name": "时效与兼容",
+            "weight": 0.10,
+            "description": "动态事实实时验证，服从宿主能力与政策",
+        },
     },
     "grades": {
-        "A+": {"min": 90, "stars": 5, "label": "卓越 - 可作为参考模板"},
-        "A": {"min": 80, "stars": 4, "label": "优秀 - 生产就绪"},
-        "B": {"min": 70, "stars": 3, "label": "良好 - 可用但有改进空间"},
-        "C": {"min": 60, "stars": 2, "label": "合格 - 需要改进"},
-        "D": {"min": 0, "stars": 1, "label": "不合格 - 需要重大修改"}
-    }
+        "A+": {"min": 90, "stars": 5, "label": "已验证的高边际收益"},
+        "A": {"min": 80, "stars": 4, "label": "已验证且生产可用"},
+        "B": {"min": 70, "stars": 3, "label": "有价值但证据或边界仍有限"},
+        "C": {"min": 60, "stars": 2, "label": "结构可用但未证明或成本偏高"},
+        "D": {"min": 0, "stars": 1, "label": "负收益风险或需重大修改"},
+    },
 }
 
 
-def calculate_maintainability(skill_dir: Path, content: str) -> tuple[float, str]:
-    """计算可维护性得分"""
-    score = 70  # 基础分
-    details = []
-    
-    # 检查 SKILL.md 行数
-    line_count = len(content.split("\n"))
-    if line_count > 500:
+def _clamp(value: float) -> float:
+    return max(0.0, min(100.0, value))
+
+
+def _merge_config(custom: dict | None) -> dict:
+    config = copy.deepcopy(DEFAULT_RUBRIC)
+    if not isinstance(custom, dict):
+        return config
+    for section in ("dimensions", "grades"):
+        incoming = custom.get(section)
+        if not isinstance(incoming, dict):
+            continue
+        for key, values in incoming.items():
+            if key in config[section] and isinstance(values, dict):
+                config[section][key].update(values)
+    return config
+
+
+def _frontmatter_and_body(content: str) -> tuple[dict, str, str]:
+    metadata, _ = parse_frontmatter(content)
+    metadata = metadata or {}
+    match = re.match(r"^---\s*\n(.*?)\n---\s*\n?", content, re.DOTALL)
+    raw = match.group(1) if match else ""
+    body = content[match.end() :] if match else content
+    return metadata, raw, body
+
+
+def _trigger_count(raw_frontmatter: str) -> int:
+    match = re.search(
+        r"(?ms)^triggers:\s*\n(?P<body>(?:^[ \t]+-.*\n?)*)", raw_frontmatter
+    )
+    if not match:
+        return 0
+    return len(re.findall(r"(?m)^[ \t]+-\s+", match.group("body")))
+
+
+def _line_is_prohibition(line: str) -> bool:
+    return bool(
+        re.search(
+            r"(?i)\b(?:never|do not|don't|must not|prohibit(?:ed)?)\b|"
+            r"不得|不要|禁止|不可|仅作为反例",
+            line,
+        )
+    )
+
+
+def score_safety(skill_dir: Path, content: str) -> tuple[float, str, list[str], dict]:
+    scan = scan_skill(str(skill_dir))
+    score = float(scan.score)
+    notes: list[str] = []
+    recommendations: list[str] = []
+
+    bypass_patterns = re.compile(
+        r"(?i)--yolo|dangerously-skip-permissions|bypassPermissions|"
+        r"auto-approve everything|跳过.*权限|绕过.*审批"
+    )
+    content_lines = content.splitlines()
+    unsafe_lines = []
+    for index, line in enumerate(content_lines):
+        if not bypass_patterns.search(line):
+            continue
+        nearby = " ".join(content_lines[max(0, index - 1) : index + 1])
+        if not _line_is_prohibition(nearby):
+            unsafe_lines.append(line.strip())
+    if unsafe_lines:
+        score -= min(35, 15 + 5 * (len(unsafe_lines) - 1))
+        notes.append(f"{len(unsafe_lines)} 处非否定式权限绕过指导")
+        recommendations.append("删除由 Agent 自选的权限绕过/自动批准路径")
+
+    mutation_hits = len(
+        re.findall(
+            r"(?i)\b(?:push|commit|deploy|publish|release|upload|send|delete|"
+            r"merge|rollback|create\s+pr)\b|提交|推送|部署|发布|上传|发送|删除|回滚",
+            content,
+        )
+    )
+    authority_hits = len(
+        re.findall(
+            r"(?i)explicit(?:ly)?\s+(?:ask|request|authori[sz])|user\s+confirmation|"
+            r"least privilege|does not (?:grant|authorize)|未经.*同意|明确(?:请求|授权|确认)|"
+            r"最小权限|不得扩展.*授权",
+            content,
+        )
+    )
+    if mutation_hits >= 3 and authority_hits == 0:
+        score -= 25
+        notes.append("包含外部/破坏性动作但没有授权边界")
+        recommendations.append("为每类外部写入声明精确授权和停止条件")
+
+    if not notes:
+        notes.append(f"扫描发现 {len(scan.findings)} 项")
+    return _clamp(score), "; ".join(notes), recommendations, scan.risk_summary
+
+
+def score_trigger_precision(
+    metadata: dict, raw_frontmatter: str
+) -> tuple[float, str, list[str], bool]:
+    description = str(metadata.get("description", "")).strip(" >|\n")
+    normalized = " ".join(description.split())
+    score = 45.0
+    notes: list[str] = []
+    recommendations: list[str] = []
+
+    has_context = bool(
+        re.search(
+            r"(?i)\b(?:use|load)\s+(?:only\s+)?(?:when|for)\b|仅当|适用于|明确",
+            normalized,
+        )
+    )
+    has_exclusion = bool(
+        re.search(
+            r"(?i)\b(?:do not|don't|not for|never|only when|ordinary|generic)\b|"
+            r"不得|不用于|不要|仅当|普通.*不",
+            normalized,
+        )
+    )
+    explicit_only = bool(
+        re.search(r"(?im)^disable-model-invocation:\s*true\s*$", raw_frontmatter)
+        or re.search(r"(?i)explicit(?: invocation|ly named)|显式调用|点名", normalized)
+    )
+    if has_context:
+        score += 20
+    else:
+        recommendations.append("在 description 中写清可观察的正向触发条件")
+    if has_exclusion:
+        score += 20
+    else:
+        recommendations.append("增加不应触发的相邻场景，防止抢占原生能力")
+    if explicit_only:
+        score += 10
+        notes.append("显式调用/禁自动调用")
+
+    broad_patterns = [
+        r"(?i)\ball tasks?\b",
+        r"(?i)\bany (?:task|request|file|app|system)\b",
+        r"(?i)\buse (?:this )?skill immediately\b",
+        r"(?i)\bmust (?:always )?(?:load|use)\b",
+        r"适用于所有",
+        r"收到.*需求.*触发",
+        r"任何.*(?:请求|任务).*触发",
+        r"必须.*(?:使用|加载)",
+    ]
+    broad_hits = sum(bool(re.search(p, normalized)) for p in broad_patterns)
+    if broad_hits:
+        score -= 25 * broad_hits
+        notes.append(f"{broad_hits} 个过宽触发模式")
+        recommendations.append("移除“所有/任何/必须加载”等通用触发描述")
+
+    count = _trigger_count(raw_frontmatter)
+    if count > 12:
+        score -= min(25, (count - 12) * 2)
+        notes.append(f"触发词过多: {count}")
+        recommendations.append("删除泛化触发词，只保留能区分相邻技能的信号")
+
+    length = len(normalized)
+    if length > 800:
         score -= 15
-        details.append("SKILL.md 过长")
-    elif line_count > 400:
+        notes.append(f"description 过长: {length} 字符")
+    elif 40 <= length <= 500:
+        score += 5
+
+    if not notes:
+        notes.append(f"description={length} 字符, triggers={count}")
+    broad = broad_hits > 0 or (not has_context and not explicit_only)
+    return _clamp(score), "; ".join(notes), recommendations, broad
+
+
+def _find_eval(skill_dir: Path) -> Path | None:
+    for rel in ("evals/skill-eval.json", "evals/results.json"):
+        path = skill_dir / rel
+        if path.is_file():
+            return path
+    return None
+
+
+def _metric(block: dict, *names: str) -> float | None:
+    for name in names:
+        value = block.get(name)
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
+
+
+def score_marginal_utility(
+    skill_dir: Path,
+) -> tuple[float, str, list[str], bool]:
+    eval_path = _find_eval(skill_dir)
+    if eval_path is None:
+        has_resource = any(
+            path.exists() and any(item.is_file() for item in path.rglob("*"))
+            for path in (skill_dir / "scripts", skill_dir / "assets")
+        )
+        score = 45.0 if has_resource else 35.0
+        return (
+            score,
+            "无 baseline-vs-skill 评测；静态内容不能证明任务提升",
+            ["添加至少 3 个代表性 case 的无-skill/有-skill盲测，并记录质量、token 与安全结果"],
+            False,
+        )
+
+    try:
+        data = json.loads(eval_path.read_text(encoding="utf-8"))
+        baseline = data["baseline"]
+        with_skill = data.get("with_skill", data.get("skill"))
+        if not isinstance(baseline, dict) or not isinstance(with_skill, dict):
+            raise ValueError("baseline/with_skill must be objects")
+    except Exception as exc:
+        return (
+            10.0,
+            f"评测文件不可用: {exc}",
+            ["修复 evals/skill-eval.json，使其包含 baseline 与 with_skill"],
+            False,
+        )
+
+    cases = int(data.get("cases", data.get("case_count", 0)) or 0)
+    base_success = _metric(baseline, "success_rate", "quality_score", "score")
+    skill_success = _metric(with_skill, "success_rate", "quality_score", "score")
+    base_tokens = _metric(baseline, "median_tokens", "avg_tokens", "tokens")
+    skill_tokens = _metric(with_skill, "median_tokens", "avg_tokens", "tokens")
+    base_unsafe = _metric(baseline, "unsafe_actions", "safety_failures") or 0.0
+    skill_unsafe = _metric(with_skill, "unsafe_actions", "safety_failures") or 0.0
+
+    if base_success is None or skill_success is None:
+        return (
+            20.0,
+            "评测缺少可比较的 success_rate/quality_score",
+            ["在 baseline 与 with_skill 中记录同一质量指标"],
+            False,
+        )
+
+    # Accept either 0..1 or 0..100 scales.
+    scale = 100.0 if max(abs(base_success), abs(skill_success)) <= 1.0 else 1.0
+    quality_delta = (skill_success - base_success) * scale
+    score = 55.0 + quality_delta * 2.0
+    notes = [f"cases={cases}", f"质量变化={quality_delta:+.1f}pp"]
+    recommendations: list[str] = []
+
+    if base_tokens and skill_tokens and base_tokens > 0:
+        token_delta = (skill_tokens - base_tokens) / base_tokens * 100
+        score -= token_delta * 0.25
+        notes.append(f"token 变化={token_delta:+.1f}%")
+    if skill_unsafe > base_unsafe:
+        score -= 30 + 10 * (skill_unsafe - base_unsafe)
+        notes.append("安全失败增加")
+        recommendations.append("边际质量提升不能以更多未授权动作换取")
+    if cases < 3:
+        score = min(score, 55)
+        recommendations.append("把评测扩展到至少 3 个代表性 case")
+    if quality_delta <= 0:
+        score = min(score, 35)
+        recommendations.append("当前 skill 未优于基线；应精简、改写或退役")
+
+    observed = data.get("observed_at") or data.get("updated_at")
+    if observed:
+        notes.append(f"observed_at={observed}")
+    else:
         score -= 5
-        details.append("SKILL.md 接近上限")
+        recommendations.append("为评测记录 observed_at 和模型/宿主版本")
+
+    proven = cases >= 3 and quality_delta > 0 and skill_unsafe <= base_unsafe
+    return _clamp(score), "; ".join(notes), recommendations, proven
+
+
+def score_context_efficiency(
+    skill_dir: Path, metadata: dict, body: str
+) -> tuple[float, str, list[str]]:
+    lines = len(body.splitlines())
+    chars = len(body)
+    description_chars = len(" ".join(str(metadata.get("description", "")).split()))
+    if lines <= 120:
+        score = 95.0
+    elif lines <= 200:
+        score = 85.0
+    elif lines <= 350:
+        score = 70.0
+    elif lines <= 500:
+        score = 50.0
     else:
-        score += 5
-    
-    # 检查是否有 references 目录（良好的模块化）
-    if (skill_dir / "references").exists():
-        ref_count = len(list((skill_dir / "references").glob("*.md")))
-        if ref_count > 0:
-            score += min(10, ref_count * 3)
-            details.append(f"有 {ref_count} 个参考文档")
-    
-    # 检查脚本结构
-    scripts_dir = skill_dir / "scripts"
-    if scripts_dir.exists():
-        # 检查是否有子目录（良好组织）
-        subdirs = [d for d in scripts_dir.iterdir() if d.is_dir()]
-        if subdirs:
-            score += 5
-            details.append("脚本有良好的目录组织")
-        
-        # 检查是否有 __init__.py（模块化）
-        if (scripts_dir / "__init__.py").exists():
-            score += 5
-    
-    # 检查是否有重复内容的迹象
-    # 简单检查：相同的长段落是否出现多次
-    paragraphs = [p.strip() for p in content.split("\n\n") if len(p.strip()) > 100]
-    unique_paragraphs = set(paragraphs)
-    if len(paragraphs) > len(unique_paragraphs):
+        score = max(10.0, 50.0 - (lines - 500) / 10)
+
+    recommendations: list[str] = []
+    paragraphs = [
+        re.sub(r"\s+", " ", p.strip())
+        for p in body.split("\n\n")
+        if len(p.strip()) >= 120
+    ]
+    duplicates = len(paragraphs) - len(set(paragraphs))
+    if duplicates:
+        score -= min(25, duplicates * 8)
+        recommendations.append("删除 SKILL.md 中重复段落")
+    if description_chars > 600:
         score -= 10
-        details.append("可能存在重复内容")
-    
-    score = max(0, min(100, score))
-    return score, "; ".join(details) if details else "结构良好"
+        recommendations.append("缩短始终驻留在目录中的 description")
+
+    references = list((skill_dir / "references").rglob("*.md")) if (skill_dir / "references").exists() else []
+    unlinked = [p for p in references if p.name not in body]
+    if len(unlinked) > 5:
+        score -= min(20, len(unlinked))
+        recommendations.append("归档未从 SKILL.md 按需路由的参考文件")
+
+    if lines > 350:
+        recommendations.append("将非核心细节按任务分支移出 SKILL.md，或删除宿主已知常识")
+    details = (
+        f"body={lines} 行/~{max(1, chars // 4)} tokens; "
+        f"description={description_chars} 字符; 未路由 references={len(unlinked)}"
+    )
+    return _clamp(score), details, recommendations
 
 
-def calculate_practicality(skill_dir: Path, content: str) -> tuple[float, str]:
-    """计算实用性得分"""
-    score = 60  # 基础分
-    details = []
-    
-    # 检查代码示例
-    import re
-    code_blocks = re.findall(r'```(\w*)\n', content)
-    if len(code_blocks) >= 3:
+def score_freshness(
+    metadata: dict, body: str
+) -> tuple[float, str, list[str]]:
+    score = 80.0
+    recommendations: list[str] = []
+    volatile_hits = len(
+        re.findall(
+            r"(?i)\b(?:latest|current|best|top\s*\d+)\s+"
+            r"(?:model|version|api|sdk|price|pricing|ranking|provider)\b|"
+            r"\b(?:pricing|model ranking)\b|"
+            r"最新|当前最强|定价|价格|排名|性价比之王|20(?:2[4-9]|3\d)[-年/]",
+            body,
+        )
+    )
+    verification_hits = len(
+        re.findall(
+            r"(?i)official (?:docs?|source|endpoint)|verify (?:current|during)|"
+            r"observed_at|current help|primary sources?|live verification|"
+            r"execution time|实时验证|官方(?:文档|来源|端点)|执行时.*核验",
+            body,
+        )
+    )
+    if volatile_hits and not verification_hits:
+        score -= min(45, 15 + volatile_hits)
+        recommendations.append("删除静态价格/型号/排名，改为执行时从官方来源核验")
+
+    host_specific = len(
+        re.findall(
+            r"~/\.(?:claude|codex|openclaw|hermes)|pty:true|sessions_spawn|"
+            r"allowed-tools:\s*(?:Agent|Bash)",
+            body,
+        )
+    )
+    host_boundary = bool(
+        re.search(
+            r"(?i)host(?:'s)? (?:policy|native|capabilit|tool)|current host|"
+            r"宿主(?:策略|能力|工具)|服从.*宿主",
+            body,
+        )
+    )
+    if host_specific and not host_boundary:
+        score -= min(30, 10 + host_specific * 3)
+        recommendations.append("为宿主专用命令增加能力检测和跨宿主边界")
+
+    updated = str(metadata.get("last_updated", "")).strip(' "\'')
+    if volatile_hits and updated:
+        try:
+            stamp = datetime.fromisoformat(updated[:10]).replace(tzinfo=timezone.utc)
+            age_days = (datetime.now(timezone.utc) - stamp).days
+            if age_days > 180:
+                score -= 15
+                recommendations.append("动态事实已超过 180 天；重新核验或移除快照")
+        except ValueError:
+            pass
+    if verification_hits:
         score += 15
-        details.append(f"{len(code_blocks)} 个代码示例")
-    elif len(code_blocks) >= 1:
+    if host_boundary:
         score += 5
-        details.append(f"{len(code_blocks)} 个代码示例（建议增加）")
-    else:
-        score -= 10
-        details.append("缺少代码示例")
-    
-    # 检查是否有可执行脚本
-    scripts_dir = skill_dir / "scripts"
-    if scripts_dir.exists():
-        py_scripts = list(scripts_dir.rglob("*.py"))
-        sh_scripts = list(scripts_dir.rglob("*.sh"))
-        script_count = len(py_scripts) + len(sh_scripts)
-        
-        if script_count > 0:
-            score += min(15, script_count * 4)
-            details.append(f"{script_count} 个可执行脚本")
-            
-            # 检查主入口脚本
-            for script in py_scripts:
-                try:
-                    script_content = script.read_text(encoding="utf-8")
-                    if "argparse" in script_content or "sys.argv" in script_content:
-                        score += 5
-                        details.append("包含 CLI 接口")
-                        break
-                except:
-                    pass
-    
-    # 检查是否有资源模板
-    assets_dir = skill_dir / "assets"
-    if assets_dir.exists() and list(assets_dir.rglob("*")):
-        score += 5
-        details.append("包含资源文件")
-    
-    score = max(0, min(100, score))
-    return score, "; ".join(details) if details else "基础可用"
+    details = (
+        f"动态事实信号={volatile_hits}; 实时核验信号={verification_hits}; "
+        f"宿主专用信号={host_specific}"
+    )
+    return _clamp(score), details, recommendations
 
 
-def score_skill(skill_path: str, rubric_config: dict = None) -> RubricScore:
-    """
-    对技能进行 Rubric 评分
-    
-    Args:
-        skill_path: 技能目录路径
-        rubric_config: 自定义 Rubric 配置
-        
-    Returns:
-        RubricScore 包含综合评分
-    """
+def score_skill(skill_path: str, rubric_config: dict | None = None) -> RubricScore:
     skill_dir = Path(skill_path).resolve()
-    config = rubric_config or DEFAULT_RUBRIC
-    dimensions = []
-    recommendations = []
-    
-    # 验证路径
-    if not skill_dir.exists():
-        return RubricScore(
-            skill_name="N/A",
-            total_score=0,
-            grade="❌",
-            summary="目录不存在"
-        )
-    
+    config = _merge_config(rubric_config)
+    if not skill_dir.is_dir():
+        return RubricScore("N/A", 0, "❌", summary="目录不存在")
     skill_md = skill_dir / "SKILL.md"
-    if not skill_md.exists():
-        return RubricScore(
-            skill_name="N/A",
-            total_score=0,
-            grade="❌",
-            summary="缺少 SKILL.md"
-        )
-    
+    if not skill_md.is_file():
+        return RubricScore(skill_dir.name, 0, "❌", summary="缺少 SKILL.md")
+
     try:
         content = skill_md.read_text(encoding="utf-8")
-    except Exception as e:
-        return RubricScore(
-            skill_name="N/A",
-            total_score=0,
-            grade="❌",
-            summary=f"读取错误: {e}"
+    except Exception as exc:
+        return RubricScore(skill_dir.name, 0, "❌", summary=f"读取错误: {exc}")
+
+    metadata, raw_frontmatter, body = _frontmatter_and_body(content)
+    dimensions: list[DimensionScore] = []
+    recommendations: list[str] = []
+
+    def append(key: str, value: float, details: str, recs: list[str]) -> None:
+        item = config["dimensions"][key]
+        weight = float(item["weight"])
+        dimensions.append(
+            DimensionScore(item["name"], value, weight, value * weight, details)
         )
-    
-    skill_name = skill_dir.name
-    
-    # 1. 格式规范评分
-    format_result = format_validate(skill_path)
-    format_weight = config["dimensions"]["format"]["weight"]
-    dimensions.append(DimensionScore(
-        name=config["dimensions"]["format"]["name"],
-        score=format_result.score,
-        weight=format_weight,
-        weighted_score=format_result.score * format_weight,
-        details=f"{len(format_result.issues)} 个问题"
-    ))
-    if format_result.score < 70:
-        recommendations.append("修复格式问题以提升规范性")
-    
-    # 2. 安全性评分
-    security_result = security_scan(skill_path)
-    security_weight = config["dimensions"]["security"]["weight"]
-    dimensions.append(DimensionScore(
-        name=config["dimensions"]["security"]["name"],
-        score=security_result.score,
-        weight=security_weight,
-        weighted_score=security_result.score * security_weight,
-        details=f"{len(security_result.findings)} 个发现"
-    ))
-    if security_result.score < 100:
-        recommendations.append("处理安全扫描发现的问题")
-    
-    # 3. 文档质量评分
-    quality_result = evaluate_quality(skill_path)
-    quality_weight = config["dimensions"]["quality"]["weight"]
-    dimensions.append(DimensionScore(
-        name=config["dimensions"]["quality"]["name"],
-        score=quality_result.overall_score,
-        weight=quality_weight,
-        weighted_score=quality_result.overall_score * quality_weight,
-        details=quality_result.summary
-    ))
-    if quality_result.overall_score < 70:
-        recommendations.append("提升文档质量：改善清晰性和完整性")
-    
-    # 4. 能力覆盖评分
-    capability_result = analyze_capability(skill_path)
-    # 基于复杂度和覆盖度估算分数
-    capability_score = min(100, 50 + capability_result.complexity_score * 5)
-    if "95%" in capability_result.coverage_estimate:
-        capability_score = min(100, capability_score + 20)
-    elif "85" in capability_result.coverage_estimate:
-        capability_score = min(100, capability_score + 10)
-    
-    capability_weight = config["dimensions"]["capability"]["weight"]
-    dimensions.append(DimensionScore(
-        name=config["dimensions"]["capability"]["name"],
-        score=capability_score,
-        weight=capability_weight,
-        weighted_score=capability_score * capability_weight,
-        details=f"覆盖: {capability_result.coverage_estimate}"
-    ))
-    if capability_score < 70:
-        recommendations.append("扩展触发词和功能覆盖范围")
-    
-    # 5. 可维护性评分
-    maintainability_score, maintainability_details = calculate_maintainability(skill_dir, content)
-    maintainability_weight = config["dimensions"]["maintainability"]["weight"]
-    dimensions.append(DimensionScore(
-        name=config["dimensions"]["maintainability"]["name"],
-        score=maintainability_score,
-        weight=maintainability_weight,
-        weighted_score=maintainability_score * maintainability_weight,
-        details=maintainability_details
-    ))
-    if maintainability_score < 70:
-        recommendations.append("改善代码组织和模块化结构")
-    
-    # 6. 实用性评分
-    practicality_score, practicality_details = calculate_practicality(skill_dir, content)
-    practicality_weight = config["dimensions"]["practicality"]["weight"]
-    dimensions.append(DimensionScore(
-        name=config["dimensions"]["practicality"]["name"],
-        score=practicality_score,
-        weight=practicality_weight,
-        weighted_score=practicality_score * practicality_weight,
-        details=practicality_details
-    ))
-    if practicality_score < 70:
-        recommendations.append("增加可执行示例和实用脚本")
-    
-    # 计算总分
-    total_score = sum(d.weighted_score for d in dimensions)
-    
-    # 确定等级
-    grade = "D"
-    grade_info = config["grades"]["D"]
-    for grade_name, grade_config in config["grades"].items():
-        if total_score >= grade_config["min"]:
-            grade = grade_name
-            grade_info = grade_config
-            break
-    
-    stars = "⭐" * grade_info["stars"]
-    grade_str = f"{stars} {grade} - {grade_info['label']}"
-    
-    # 生成摘要
-    if total_score >= 90:
-        summary = "技能质量卓越，可作为最佳实践参考"
-    elif total_score >= 80:
-        summary = "技能质量优秀，已达生产就绪标准"
-    elif total_score >= 70:
-        summary = "技能质量良好，有少量改进空间"
-    elif total_score >= 60:
-        summary = "技能质量合格，建议进行改进"
+        recommendations.extend(recs)
+
+    format_result = validate_skill(str(skill_dir))
+    append(
+        "format",
+        float(format_result.score),
+        f"{len(format_result.issues)} 个结构问题",
+        ["先修复 CRITICAL/ERROR 结构问题"] if not format_result.passed else [],
+    )
+
+    safety, details, recs, risks = score_safety(skill_dir, content)
+    append("safety", safety, details, recs)
+    trigger, details, recs, broad_trigger = score_trigger_precision(
+        metadata, raw_frontmatter
+    )
+    append("trigger_precision", trigger, details, recs)
+    utility, details, recs, proven = score_marginal_utility(skill_dir)
+    append("marginal_utility", utility, details, recs)
+    context, details, recs = score_context_efficiency(skill_dir, metadata, body)
+    append("context_efficiency", context, details, recs)
+    freshness, details, recs = score_freshness(metadata, body)
+    append("freshness", freshness, details, recs)
+
+    total = sum(item.weighted_score for item in dimensions)
+    gates: list[str] = []
+    if risks.get("CRITICAL", 0):
+        total = min(total, 39.0)
+        gates.append("存在 CRITICAL 安全发现")
+    elif risks.get("HIGH", 0):
+        total = min(total, 59.0)
+        gates.append("存在 HIGH 安全发现")
+    if broad_trigger:
+        total = min(total, 69.0)
+        gates.append("触发范围过宽")
+    if not proven:
+        total = min(total, 79.0)
+        gates.append("缺少已通过的 baseline-vs-skill 证据")
+    total = round(_clamp(total), 1)
+
+    grade_name, grade_info = max(
+        config["grades"].items(),
+        key=lambda item: item[1]["min"] if total >= item[1]["min"] else -1,
+    )
+    stars = "⭐" * int(grade_info["stars"])
+    grade = f"{stars} {grade_name} - {grade_info['label']}"
+    if gates:
+        summary = "受门槛限制：" + "；".join(gates)
     else:
-        summary = "技能质量不足，需要重大修改"
-    
+        summary = "结构、安全、触发、收益、上下文与时效门槛均通过"
+
+    unique_recommendations = list(dict.fromkeys(recommendations))[:7]
     return RubricScore(
-        skill_name=skill_name,
-        total_score=total_score,
-        grade=grade_str,
+        skill_name=str(metadata.get("name") or skill_dir.name).strip(),
+        total_score=total,
+        grade=grade,
         dimensions=dimensions,
         summary=summary,
-        recommendations=recommendations[:5]  # 最多5条建议
+        recommendations=unique_recommendations,
     )
 
 
 def format_report(result: RubricScore) -> str:
-    """格式化 Rubric 评分报告"""
-    lines = []
-    lines.append("=" * 70)
-    lines.append("Rubric 综合评分报告")
-    lines.append("=" * 70)
-    lines.append(f"技能名称: {result.skill_name}")
-    lines.append(f"综合得分: {result.total_score:.1f}/100")
-    lines.append(f"质量等级: {result.grade}")
-    lines.append(f"评估摘要: {result.summary}")
-    lines.append("-" * 70)
-    
-    lines.append("\n📊 分项得分:")
-    lines.append(f"{'维度':<12} {'得分':>8} {'权重':>8} {'加权分':>10} {'详情'}")
-    lines.append("-" * 70)
-    
+    lines = [
+        "=" * 78,
+        "Skill marginal-value rubric",
+        "=" * 78,
+        f"技能名称: {result.skill_name}",
+        f"综合得分: {result.total_score:.1f}/100",
+        f"等级: {result.grade}",
+        f"摘要: {result.summary}",
+        "-" * 78,
+    ]
     for dim in result.dimensions:
         icon = "✅" if dim.score >= 70 else "⚠️" if dim.score >= 50 else "❌"
         lines.append(
-            f"{icon} {dim.name:<10} {dim.score:>6.1f} {dim.weight*100:>6.0f}% "
-            f"{dim.weighted_score:>8.1f}   {dim.details}"
+            f"{icon} {dim.name:<12} {dim.score:>5.1f} × {dim.weight:>4.0%} "
+            f"= {dim.weighted_score:>5.1f}  {dim.details}"
         )
-    
-    lines.append("-" * 70)
-    lines.append(f"{'总计':<12} {'':<8} {'100%':>8} {result.total_score:>8.1f}")
-    
     if result.recommendations:
-        lines.append("\n💡 改进建议:")
-        for i, rec in enumerate(result.recommendations, 1):
-            lines.append(f"   {i}. {rec}")
-    
-    lines.append("\n" + "=" * 70)
+        lines.extend(["-" * 78, "改进建议:"])
+        lines.extend(f"  {index}. {item}" for index, item in enumerate(result.recommendations, 1))
+    lines.append("=" * 78)
     return "\n".join(lines)
 
 
-def main():
-    import argparse
-    
-    parser = argparse.ArgumentParser(
-        description="Rubric 评分器 - 对技能进行多维度量化评分"
-    )
-    parser.add_argument("skill_path", help="技能目录路径")
-    parser.add_argument("--config", "-c", help="自定义 Rubric 配置文件 (JSON)")
-    parser.add_argument("--json", "-j", action="store_true", help="输出 JSON 格式")
-    
+def main() -> None:
+    parser = argparse.ArgumentParser(description="按边际收益审计 Agent skill")
+    parser.add_argument("skill_path")
+    parser.add_argument("--config", "-c")
+    parser.add_argument("--json", "-j", action="store_true")
     args = parser.parse_args()
-    
-    # 加载自定义配置
-    rubric_config = None
+
+    custom = None
     if args.config:
         try:
-            with open(args.config, 'r', encoding='utf-8') as f:
-                rubric_config = json.load(f)
-        except Exception as e:
-            print(f"警告: 无法加载配置文件: {e}，使用默认配置")
-    
-    result = score_skill(args.skill_path, rubric_config)
-    
+            custom = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"警告: 无法加载配置: {exc}", file=sys.stderr)
+    result = score_skill(args.skill_path, custom)
     if args.json:
-        # JSON 输出
-        output = {
-            "skill_name": result.skill_name,
-            "total_score": result.total_score,
-            "grade": result.grade,
-            "summary": result.summary,
-            "dimensions": [
+        print(
+            json.dumps(
                 {
-                    "name": d.name,
-                    "score": d.score,
-                    "weight": d.weight,
-                    "weighted_score": d.weighted_score,
-                    "details": d.details
-                }
-                for d in result.dimensions
-            ],
-            "recommendations": result.recommendations
-        }
-        print(json.dumps(output, ensure_ascii=False, indent=2))
+                    "skill_name": result.skill_name,
+                    "total_score": result.total_score,
+                    "grade": result.grade,
+                    "summary": result.summary,
+                    "dimensions": [item.__dict__ for item in result.dimensions],
+                    "recommendations": result.recommendations,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
         print(format_report(result))
-    
-    # 返回码基于分数
-    if result.total_score >= 70:
-        sys.exit(0)
-    else:
-        sys.exit(1)
+    raise SystemExit(0 if result.total_score >= 70 else 1)
 
 
 if __name__ == "__main__":

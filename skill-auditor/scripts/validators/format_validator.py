@@ -83,7 +83,8 @@ def parse_frontmatter(content: str) -> tuple[Optional[dict], Optional[str]]:
             
             current_key = match.group(1).lower()
             value = match.group(2).strip()
-            current_value_lines = [value] if value else []
+            # YAML block scalar indicators are syntax, not description text.
+            current_value_lines = [] if value in {">", ">-", "|", "|-"} else ([value] if value else [])
         elif current_key and line.strip():
             # 多行值的续行
             current_value_lines.append(line.strip())
@@ -281,8 +282,12 @@ def validate_scripts(skill_dir: Path) -> list[Issue]:
         
         rel_path = str(script.relative_to(skill_dir))
         
-        # 检查入口点
-        if "if __name__" not in script_content:
+        # Only executable CLI scripts need a main guard. Library modules and
+        # __init__.py files are valid without one.
+        is_cli = script.name != "__init__.py" and (
+            script_content.startswith("#!") or "argparse.ArgumentParser" in script_content
+        )
+        if is_cli and "if __name__" not in script_content:
             issues.append(Issue(
                 severity=Severity.WARNING,
                 code="SC002",
