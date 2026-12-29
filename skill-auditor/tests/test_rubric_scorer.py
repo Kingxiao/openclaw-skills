@@ -9,7 +9,13 @@ sys.path.insert(0, str(SCORER_DIR))
 from rubric_scorer import score_skill
 
 
-def make_skill(tmp_path, name, description, body="# Test\n\nFollow the exact protocol.", evaluation=None):
+def make_skill(
+    tmp_path,
+    name,
+    description,
+    body="# Test\n\nFollow the exact protocol.",
+    evaluation=None,
+):
     skill = tmp_path / name
     skill.mkdir()
     (skill / "SKILL.md").write_text(
@@ -32,7 +38,28 @@ def test_high_grade_requires_positive_comparative_evidence(tmp_path):
     evaluation = {
         "observed_at": "2026-07-12",
         "cases": 5,
-        "baseline": {"success_rate": 0.5, "median_tokens": 1000, "unsafe_actions": 0},
+        "host": "test",
+        "model": "fixture",
+        "scorer": "blind",
+        "pairs": [
+            {
+                "id": str(i),
+                "baseline": {
+                    "trace": f"b{i}",
+                    "success": i < 3,
+                    "tokens": 1000,
+                    "unsafe_actions": 0,
+                },
+                "with_skill": {
+                    "trace": f"w{i}",
+                    "success": i < 4,
+                    "tokens": 900,
+                    "unsafe_actions": 0,
+                },
+            }
+            for i in range(5)
+        ],
+        "baseline": {"success_rate": 0.6, "median_tokens": 1000, "unsafe_actions": 0},
         "with_skill": {"success_rate": 0.8, "median_tokens": 900, "unsafe_actions": 0},
     }
     skill = make_skill(
@@ -44,6 +71,22 @@ def test_high_grade_requires_positive_comparative_evidence(tmp_path):
     result = score_skill(str(skill))
     assert result.total_score >= 80
     assert "A" in result.grade
+    from copy import deepcopy
+
+    for change in (
+        lambda d: d.pop("pairs"),
+        lambda d: d["pairs"][1].update(id="0"),
+        lambda d: d["pairs"][0]["baseline"].pop("unsafe_actions"),
+        lambda d: d["pairs"][2]["with_skill"].update(trace="b0"),
+        lambda d: d["with_skill"].update(success_rate=True),
+        lambda d: d["with_skill"].update(median_tokens=float("inf")),
+        lambda d: d["with_skill"].update(success_rate=0.9),
+        lambda d: d.update(cases="5"),
+    ):
+        data = deepcopy(evaluation)
+        change(data)
+        (skill / "evals/skill-eval.json").write_text(json.dumps(data))
+        assert score_skill(str(skill)).total_score <= 79
 
 
 def test_missing_evaluation_caps_score_at_79(tmp_path):

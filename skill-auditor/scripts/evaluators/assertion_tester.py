@@ -87,8 +87,9 @@ def parse_assertion(assertion: str) -> tuple[AssertionType, dict]:
     
     # 尝试匹配内置规则
     for rule_pattern, config in BUILTIN_RULES.items():
-        match = re.search(rule_pattern, assertion)
+        match = re.fullmatch(rule_pattern, assertion)
         if match:
+            assert isinstance(config["type"], AssertionType)
             return config["type"], {"match": match, **config}
     
     # 默认为行为性断言（需要 LLM）
@@ -98,7 +99,7 @@ def parse_assertion(assertion: str) -> tuple[AssertionType, dict]:
 def check_existence(content: str, keyword: str, positive: bool = True) -> tuple[bool, str]:
     """检查内容是否存在"""
     # 构建搜索模式
-    pattern = re.compile(keyword, re.IGNORECASE)
+    pattern = re.compile(re.escape(keyword), re.IGNORECASE)
     matches = pattern.findall(content)
     
     if positive:
@@ -121,7 +122,7 @@ def check_count(content: str, count: int, pattern: str) -> tuple[bool, str]:
         passed = code_blocks >= count
         return passed, f"实际: {code_blocks} 个, 要求: >= {count} 个"
     
-    matches = re.findall(pattern, content, re.IGNORECASE)
+    matches = re.findall(re.escape(pattern), content, re.IGNORECASE)
     passed = len(matches) >= count
     return passed, f"实际: {len(matches)} 个, 要求: >= {count} 个"
 
@@ -155,7 +156,7 @@ def check_style_rule(content: str, target: str, requirement: str, skill_dir: Pat
         return passed, f"{with_docstring}/{total} 个脚本有 docstring"
     
     # 通用风格检查
-    return True, "规则匹配（简单模式）"
+    return False, "静态模式无法验证此规则"
 
 
 def evaluate_assertion_simple(assertion: str, content: str, skill_dir: Path) -> AssertionResult:
@@ -225,11 +226,11 @@ def evaluate_assertion_simple(assertion: str, content: str, skill_dir: Path) -> 
     if assertion_type == AssertionType.BEHAVIOR:
         return AssertionResult(
             assertion=assertion,
-            passed=True,  # 默认通过，提示需要 LLM
+            passed=False,
             assertion_type=assertion_type,
             confidence=0.5,
             evidence="需要 LLM 进行语义验证",
-            suggestion="使用 --llm 模式进行深度验证"
+            suggestion="独立核查实际行为"
         )
     
     # 默认处理：尝试关键词搜索
@@ -249,11 +250,11 @@ def evaluate_assertion_simple(assertion: str, content: str, skill_dir: Path) -> 
     
     return AssertionResult(
         assertion=assertion,
-        passed=True,
+        passed=False,
         assertion_type=AssertionType.BEHAVIOR,
         confidence=0.3,
         evidence="无法在简单模式下验证",
-        suggestion="使用 --llm 模式进行深度验证"
+        suggestion="独立核查实际行为"
     )
 
 

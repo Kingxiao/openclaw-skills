@@ -67,6 +67,8 @@ class AuditResult:
     overall_score: float
     grade: str
     passed: bool
+    checks_passed: bool = False
+    functional_status: str = "unverified"
     format_result: Optional[dict] = None
     security_result: Optional[dict] = None
     quality_result: Optional[dict] = None
@@ -80,9 +82,9 @@ class AuditResult:
 
 def run_audit(
     skill_path: str,
-    checks: list = None,
-    baseline_path: str = None,
-    assertions_file: str = None,
+    checks: Optional[list] = None,
+    baseline_path: Optional[str] = None,
+    assertions_file: Optional[str] = None,
 ) -> AuditResult:
     """
     运行完整审计
@@ -120,6 +122,20 @@ def run_audit(
             summary="缺少 SKILL.md 文件",
         )
 
+    for root in (skill_dir, Path(baseline_path).resolve() if baseline_path else None):
+        if root and (
+            not root.is_dir() or any(item.is_symlink() for item in root.rglob("*"))
+        ):
+            return AuditResult(
+                skill_dir.name,
+                str(skill_dir),
+                datetime.now().isoformat(),
+                0,
+                "",
+                False,
+                summary="请先提供不含符号链接的隔离目录",
+            )
+
     skill_name = skill_dir.name
     # Default to decision-relevant gates. Readability and capability extraction
     # remain optional diagnostics; they must not reward extra sections, trigger
@@ -131,7 +147,14 @@ def run_audit(
         extras = [c for c in checks if c != "all" and c not in ALL_CHECKS]
         all_checks = ALL_CHECKS + extras
     else:
-        all_checks = checks or DEFAULT_CHECKS
+        all_checks = list(checks or DEFAULT_CHECKS)
+    for name, path in (("regression", baseline_path), ("assertions", assertions_file)):
+        if path and name not in all_checks:
+            all_checks.append(name)
+        elif not path and name in all_checks:
+            raise ValueError(f"{name} 缺少对应输入文件或目录")
+    if set(all_checks) - set(ALL_CHECKS + ["regression", "assertions"]):
+        raise ValueError("未知检查类型")
 
     result = AuditResult(
         skill_name=skill_name,
@@ -139,7 +162,8 @@ def run_audit(
         audit_time=datetime.now().isoformat(),
         overall_score=0,
         grade="",
-        passed=True,
+        passed=False,
+        checks_passed=True,
     )
 
     # 1. 格式验证
@@ -155,7 +179,7 @@ def run_audit(
             ],
         }
         if not format_result.passed:
-            result.passed = False
+            result.checks_passed = False
 
     # 2. 安全扫描
     if "security" in all_checks:
@@ -176,7 +200,7 @@ def run_audit(
             ],
         }
         if not security_result.passed:
-            result.passed = False
+            result.checks_passed = False
 
     # 3. 质量评估
     if "quality" in all_checks:
@@ -224,7 +248,7 @@ def run_audit(
         result.grade = rubric_result.grade
         result.recommendations = rubric_result.recommendations
         if rubric_result.total_score < 70:
-            result.passed = False
+            result.checks_passed = False
 
     # 6. 回归检测（可选）
     if baseline_path and "regression" in all_checks:
@@ -239,7 +263,7 @@ def run_audit(
             "summary": regression_result.summary,
         }
         if not regression_result.passed:
-            result.passed = False
+            result.checks_passed = False
 
     # 7. 断言测试（可选）
     if assertions_file and "assertions" in all_checks:
@@ -252,10 +276,15 @@ def run_audit(
                     line = line.strip()
                     if line and not line.startswith("#"):
                         assertions.append(line)
-        except:
-            pass
+        except (OSError, UnicodeError) as exc:
+            result.assertion_result = {"error": str(exc)}
 
-        if assertions:
+        if not assertions:
+            result.checks_passed = False
+            result.assertion_result = result.assertion_result or {
+                "error": "没有可执行断言"
+            }
+        else:
             assertion_result = run_assertions(str(skill_dir), assertions)
             result.assertion_result = {
                 "total": assertion_result.total,
@@ -266,9 +295,12 @@ def run_audit(
                 * 100,
             }
 
-    # 生成摘要
-    if result.overall_score >= 70 and result.passed:
-        result.summary = f"✅ 审计通过 - 得分: {result.overall_score:.1f}/100"
+            if assertion_result.failed or assertion_result.total != len(assertions):
+                result.checks_passed = False
+
+    # A package cannot attest to its own behavior.
+    if result.checks_passed:
+        result.summary = "所选静态检查通过。功能未验证，需独立复核实现和对照记录。"
     else:
         issues = []
         if result.format_result and not result.format_result.get("passed"):
@@ -277,9 +309,12 @@ def run_audit(
             issues.append("安全风险")
         if result.regression_result and not result.regression_result.get("passed"):
             issues.append("回归问题")
-        result.summary = (
-            f"⚠️ 审计发现问题: {', '.join(issues) if issues else '质量评分偏低'}"
-        )
+        if result.assertion_result and (
+            result.assertion_result.get("error")
+            or result.assertion_result.get("failed")
+        ):
+            issues.append("断言未通过或无法验证")
+        result.summary = f"功能未验证。静态检查发现问题: {', '.join(issues) if issues else '质量评分偏低'}"
 
     return result
 
@@ -302,7 +337,7 @@ def format_markdown_report(result: AuditResult) -> str:
     lines.append("|------|------|")
     lines.append(f"| 综合得分 | **{result.overall_score:.1f}/100** |")
     lines.append(f"| 质量等级 | {result.grade} |")
-    lines.append(f"| 审计结果 | {'✅ 通过' if result.passed else '❌ 不通过'} |")
+    lines.append(f"| 所选静态检查 | {'通过' if result.checks_passed else '不通过'} |")
     lines.append(f"| 摘要 | {result.summary} |")
     lines.append("")
 
@@ -406,7 +441,7 @@ def format_console_report(result: AuditResult) -> str:
     lines.append("-" * 70)
     lines.append(f"综合得分: {result.overall_score:.1f}/100")
     lines.append(f"质量等级: {result.grade}")
-    lines.append(f"审计结果: {'✅ 通过' if result.passed else '❌ 不通过'}")
+    lines.append(f"所选静态检查: {'通过' if result.checks_passed else '不通过'}")
     lines.append(f"摘要: {result.summary}")
     lines.append("-" * 70)
 
@@ -490,28 +525,15 @@ def main():
         help="输出格式 (默认: console)",
     )
 
-    args = parser.parse_args()
-
-    # 解析检查类型
-    checks = None
-    if args.check:
-        checks = [c.strip() for c in args.check.split(",")]
-        if args.baseline:
-            checks.append("regression")
-        if args.assertions:
-            checks.append("assertions")
-    elif args.baseline:
-        checks = ["format", "security", "quality", "capability", "rubric", "regression"]
-    elif args.assertions:
-        checks = ["format", "security", "quality", "capability", "rubric", "assertions"]
-
-    # 运行审计
-    result = run_audit(
-        args.skill_path,
-        checks=checks,
-        baseline_path=args.baseline,
-        assertions_file=args.assertions,
+    parser.add_argument(
+        "--static-only", action="store_true", help="只按所选静态检查设置退出码"
     )
+    args = parser.parse_args()
+    checks = [c.strip() for c in args.check.split(",")] if args.check else None
+    try:
+        result = run_audit(args.skill_path, checks, args.baseline, args.assertions)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # 生成报告
     if args.format == "json":
@@ -523,6 +545,10 @@ def main():
                 "overall_score": result.overall_score,
                 "grade": result.grade,
                 "passed": result.passed,
+                "checks_passed": result.checks_passed,
+                "functional_status": result.functional_status,
+                "regression": result.regression_result,
+                "assertions": result.assertion_result,
                 "summary": result.summary,
                 "format": result.format_result,
                 "security": result.security_result,
@@ -548,7 +574,7 @@ def main():
         print(report)
 
     # 返回码
-    sys.exit(0 if result.passed else 1)
+    sys.exit(1 if not result.checks_passed else (0 if args.static_only else 2))
 
 
 if __name__ == "__main__":

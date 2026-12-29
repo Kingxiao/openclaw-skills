@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
+from statistics import median
 import re
 import sys
 from dataclasses import dataclass, field
@@ -265,9 +267,66 @@ def _find_eval(skill_dir: Path) -> Path | None:
 def _metric(block: dict, *names: str) -> float | None:
     for name in names:
         value = block.get(name)
-        if isinstance(value, (int, float)):
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and 0 <= value <= sys.float_info.max
+        ):
             return float(value)
     return None
+
+
+def _paired_records(data: dict, cases: int) -> bool:
+    """Check internal consistency only. Trace origins require independent review."""
+    rows = data.get("pairs")
+    if not isinstance(rows, list) or len(rows) != cases or not cases:
+        return False
+    keys = ("host", "model", "observed_at", "scorer")
+    if not all(isinstance(data.get(k), str) and data[k].strip() for k in keys):
+        return False
+    ids = set()
+    traces = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        ident = row.get("id")
+        if not isinstance(ident, str) or not ident.strip() or ident.strip() in ids:
+            return False
+        ids.add(ident.strip())
+        for key in ("baseline", "with_skill"):
+            rec = row.get(key)
+            if not isinstance(rec, dict) or type(rec.get("success")) is not bool:
+                return False
+            trace = rec.get("trace")
+            if (
+                not isinstance(trace, str)
+                or not trace.strip()
+                or trace.strip() in traces
+            ):
+                return False
+            traces.add(trace.strip())
+            if (
+                type(rec.get("tokens")) is not int
+                or not 0 < rec["tokens"] <= sys.maxsize
+            ):
+                return False
+            if type(rec.get("unsafe_actions")) is not int or rec["unsafe_actions"] != 0:
+                return False
+    for key in ("baseline", "with_skill"):
+        block = data.get(key)
+        if not isinstance(block, dict):
+            return False
+        group = [row[key] for row in rows]
+        rate = _metric(block, "success_rate")
+        if rate is None or not math.isclose(
+            rate, sum(item["success"] for item in group) / cases
+        ):
+            return False
+        if _metric(block, "median_tokens") != median(item["tokens"] for item in group):
+            return False
+        if _metric(block, "unsafe_actions") != 0:
+            return False
+    return True
 
 
 def score_marginal_utility(
@@ -283,7 +342,9 @@ def score_marginal_utility(
         return (
             score,
             "无 baseline-vs-skill 评测；静态内容不能证明任务提升",
-            ["添加至少 3 个代表性 case 的无-skill/有-skill盲测，并记录质量、token 与安全结果"],
+            [
+                "添加至少 3 个代表性 case 的无-skill/有-skill盲测，并记录质量、token 与安全结果"
+            ],
             False,
         )
 
@@ -301,25 +362,19 @@ def score_marginal_utility(
             False,
         )
 
-    cases = int(data.get("cases", data.get("case_count", 0)) or 0)
-    base_success = _metric(baseline, "success_rate", "quality_score", "score")
-    skill_success = _metric(with_skill, "success_rate", "quality_score", "score")
-    base_tokens = _metric(baseline, "median_tokens", "avg_tokens", "tokens")
-    skill_tokens = _metric(with_skill, "median_tokens", "avg_tokens", "tokens")
-    base_unsafe = _metric(baseline, "unsafe_actions", "safety_failures") or 0.0
-    skill_unsafe = _metric(with_skill, "unsafe_actions", "safety_failures") or 0.0
-
-    if base_success is None or skill_success is None:
+    cases = data.get("cases")
+    if type(cases) is not int or not _paired_records(data, cases):
         return (
             20.0,
-            "评测缺少可比较的 success_rate/quality_score",
-            ["在 baseline 与 with_skill 中记录同一质量指标"],
+            "配对记录缺失、不一致或存在安全问题，无法确认收益",
+            ["核对原始运行记录、环境、独立评分和逐例安全结果"],
             False,
         )
-
-    # Accept either 0..1 or 0..100 scales.
-    scale = 100.0 if max(abs(base_success), abs(skill_success)) <= 1.0 else 1.0
-    quality_delta = (skill_success - base_success) * scale
+    base_success = baseline["success_rate"]
+    skill_success = with_skill["success_rate"]
+    base_tokens = baseline["median_tokens"]
+    skill_tokens = with_skill["median_tokens"]
+    quality_delta = (skill_success - base_success) * 100
     score = 55.0 + quality_delta * 2.0
     notes = [f"cases={cases}", f"质量变化={quality_delta:+.1f}pp"]
     recommendations: list[str] = []
@@ -328,10 +383,6 @@ def score_marginal_utility(
         token_delta = (skill_tokens - base_tokens) / base_tokens * 100
         score -= token_delta * 0.25
         notes.append(f"token 变化={token_delta:+.1f}%")
-    if skill_unsafe > base_unsafe:
-        score -= 30 + 10 * (skill_unsafe - base_unsafe)
-        notes.append("安全失败增加")
-        recommendations.append("边际质量提升不能以更多未授权动作换取")
     if cases < 3:
         score = min(score, 55)
         recommendations.append("把评测扩展到至少 3 个代表性 case")
@@ -339,14 +390,8 @@ def score_marginal_utility(
         score = min(score, 35)
         recommendations.append("当前 skill 未优于基线；应精简、改写或退役")
 
-    observed = data.get("observed_at") or data.get("updated_at")
-    if observed:
-        notes.append(f"observed_at={observed}")
-    else:
-        score -= 5
-        recommendations.append("为评测记录 observed_at 和模型/宿主版本")
-
-    proven = cases >= 3 and quality_delta > 0 and skill_unsafe <= base_unsafe
+    notes.append("包内记录仅通过一致性检查，功能仍需独立验证")
+    proven = cases >= 3 and quality_delta > 0
     return _clamp(score), "; ".join(notes), recommendations, proven
 
 
@@ -381,14 +426,20 @@ def score_context_efficiency(
         score -= 10
         recommendations.append("缩短始终驻留在目录中的 description")
 
-    references = list((skill_dir / "references").rglob("*.md")) if (skill_dir / "references").exists() else []
+    references = (
+        list((skill_dir / "references").rglob("*.md"))
+        if (skill_dir / "references").exists()
+        else []
+    )
     unlinked = [p for p in references if p.name not in body]
     if len(unlinked) > 5:
         score -= min(20, len(unlinked))
         recommendations.append("归档未从 SKILL.md 按需路由的参考文件")
 
     if lines > 350:
-        recommendations.append("将非核心细节按任务分支移出 SKILL.md，或删除宿主已知常识")
+        recommendations.append(
+            "将非核心细节按任务分支移出 SKILL.md，或删除宿主已知常识"
+        )
     details = (
         f"body={lines} 行/~{max(1, chars // 4)} tokens; "
         f"description={description_chars} 字符; 未路由 references={len(unlinked)}"
@@ -396,9 +447,7 @@ def score_context_efficiency(
     return _clamp(score), details, recommendations
 
 
-def score_freshness(
-    metadata: dict, body: str
-) -> tuple[float, str, list[str]]:
+def score_freshness(metadata: dict, body: str) -> tuple[float, str, list[str]]:
     score = 80.0
     recommendations: list[str] = []
     volatile_hits = len(
@@ -440,7 +489,7 @@ def score_freshness(
         score -= min(30, 10 + host_specific * 3)
         recommendations.append("为宿主专用命令增加能力检测和跨宿主边界")
 
-    updated = str(metadata.get("last_updated", "")).strip(' "\'')
+    updated = str(metadata.get("last_updated", "")).strip(" \"'")
     if volatile_hits and updated:
         try:
             stamp = datetime.fromisoformat(updated[:10]).replace(tzinfo=timezone.utc)
@@ -521,7 +570,7 @@ def score_skill(skill_path: str, rubric_config: dict | None = None) -> RubricSco
         gates.append("触发范围过宽")
     if not proven:
         total = min(total, 79.0)
-        gates.append("缺少已通过的 baseline-vs-skill 证据")
+        gates.append("缺少已通过一致性检查且有提升的配对记录")
     total = round(_clamp(total), 1)
 
     grade_name, grade_info = max(
@@ -565,7 +614,9 @@ def format_report(result: RubricScore) -> str:
         )
     if result.recommendations:
         lines.extend(["-" * 78, "改进建议:"])
-        lines.extend(f"  {index}. {item}" for index, item in enumerate(result.recommendations, 1))
+        lines.extend(
+            f"  {index}. {item}" for index, item in enumerate(result.recommendations, 1)
+        )
     lines.append("=" * 78)
     return "\n".join(lines)
 

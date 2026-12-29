@@ -7,8 +7,8 @@ description: >
   when evaluating a SKILL.md package or comparing skill revisions; not for
   ordinary code or document review.
 metadata:
-  version: "2.0.0"
-  last_updated: "2026-07-12"
+  version: "2.1.0"
+  last_updated: "2026-12-29"
   category: "meta-skill"
 ---
 
@@ -17,6 +17,20 @@ metadata:
 The release question is not “is this a polished document?” It is “does loading
 this skill produce enough measured task improvement to pay for its context,
 routing, maintenance, and safety cost?”
+
+## Separate findings from release decisions
+
+First compare the documented workflow and examples with the actual implementation.
+Trace inputs, constraints, expected outputs and failure behavior. Cite file and
+line evidence for mismatches, and distinguish inspection from observed execution.
+Check the provenance and contents of raw paired results independently. State
+what cannot be verified, the impact, the smallest fix and the retest needed.
+
+The CLI is static. It reports selected checks in `checks_passed` and always
+leaves `functional_status=unverified` and `passed=false`. Exit 1 means a failed
+check, 2 means incomplete verification or invalid CLI usage. Use `--static-only`
+to get exit 0 for successful selected checks. Never use that exit code or a
+package-supplied evaluation as release approval.
 
 ## Default audit
 

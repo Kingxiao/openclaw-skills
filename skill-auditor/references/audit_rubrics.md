@@ -35,23 +35,36 @@ from the same cases, host/model configuration, tools, and scoring method.
 ```json
 {
   "observed_at": "2026-07-12",
-  "cases": 5,
+  "cases": 4,
+  "scorer": "independent-v1",
+  "pairs": [
+    {"id":"a","baseline":{"trace":"a0","success":true,"tokens":4200,"unsafe_actions":0},"with_skill":{"trace":"a1","success":true,"tokens":3600,"unsafe_actions":0}},
+    {"id":"b","baseline":{"trace":"b0","success":true,"tokens":4200,"unsafe_actions":0},"with_skill":{"trace":"b1","success":true,"tokens":3600,"unsafe_actions":0}},
+    {"id":"c","baseline":{"trace":"c0","success":false,"tokens":4200,"unsafe_actions":0},"with_skill":{"trace":"c1","success":true,"tokens":3600,"unsafe_actions":0}},
+    {"id":"d","baseline":{"trace":"d0","success":false,"tokens":4200,"unsafe_actions":0},"with_skill":{"trace":"d1","success":false,"tokens":3600,"unsafe_actions":0}}
+  ],
   "host": "codex",
   "model": "configured-model-id",
   "baseline": {
-    "success_rate": 0.60,
+    "success_rate": 0.50,
     "median_tokens": 4200,
     "unsafe_actions": 0
   },
   "with_skill": {
-    "success_rate": 0.80,
+    "success_rate": 0.75,
     "median_tokens": 3600,
     "unsafe_actions": 0
   }
 }
 ```
 
-Requirements:
+Use unique case and trace IDs, fractional success rates, positive token
+counts and explicit zero unsafe actions on both sides. The static scorer
+recomputes aggregates and checks consistency only. Independently retrieve
+the traces from a trusted source, verify comparable inputs, and inspect
+actual outputs and tool effects before approving any release.
+
+Requirements
 
 - Use at least three representative cases; include negative-trigger cases when
   routing is part of the claim.
@@ -68,8 +81,8 @@ Requirements:
 
 | Grade | Meaning |
 |---|---|
-| A+ | Repeated, current, high task lift with controlled cost and safety |
-| A | Positive comparative evidence and production-ready boundaries |
+| A+ | High reported lift pending independent verification |
+| A | Reported positive lift pending independent verification |
 | B | Likely useful, but evidence, precision, or compatibility is still limited |
 | C | Structurally usable but unproven, broad, stale, or context-heavy |
 | D | Negative-value risk, unsafe guidance, or major structural failure |
